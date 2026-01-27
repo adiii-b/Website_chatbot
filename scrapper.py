@@ -299,7 +299,6 @@ if __name__ == "__main__":
 # USER_AGENT = "Mozilla/5.0 (compatible; CustomCrawler/1.0; +https://example.com/bot)"
 # POLITE_DELAY = 1.0
 # # MONGO_URI = "mongodb://localhost:27017/"
-# MONGO_URI = "mongodb+srv://rajathda:Sp99l0ZXuszijwar@cluster0.x9apgd4.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
 # MONGO_DBNAME = "chat_bot_db"
 # MONGO_COLLECTION = "pages"
 
