@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>M-IT Bot</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+
+  <style>
+    /* Fullscreen dark overlay */
+    body {
+
+      margin: 0;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items:flex-end;      /* CENTER VERTICALLY */
+      justify-content:right;  /* CENTER HORIZONTALLY */
+      font-family: system-ui, sans-serif;
+    }
+
+    /* Center popup box */
+    #modal {
+      width: 420px;             /* SMALL SIZE */
+      height: 600px;
+      bottom: 30px;
+      right: 30px;
+      max-width: 90vw;
+      max-height: 90vh;
+      background: #ffffff;
+      border-radius: 16px;
+      overflow: hidden;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Close button */
+    #close {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      border: none;
+      background: #0ea5e9;
+      color: #fff;
+      font-size: 18px;
+      cursor: pointer;
+      z-index: 10;
+      line-height: 32px;
+    }
+
+    /* Chat iframe */
+    iframe {
+      width: 100%;
+      height: 100%;
+      border: none;
+    }
+
+    /* Mobile tweak */
+    @media (max-width: 480px) {
+      #modal {
+        width: 95vw;
+        height: 85vh;
+        border-radius: 12px;
+        }
+    }
+  </style>
+</head>
+<body>
+
+<div id="modal">
+  <button id="close">×</button>
+  <iframe id="bot-frame"></iframe>
+</div>
+
+<script>
+  const params = new URLSearchParams(location.search);
+  const botId = params.get("bot_id");
+
+  document.getElementById("bot-frame").src =
+    `${location.origin}/bot/${botId}`;
+
+  document.getElementById("close").onclick = () => {
+    parent.postMessage("MIT_BOT_CLOSE", "*");
+  };
+</script>
+
+</body>
+</html>
