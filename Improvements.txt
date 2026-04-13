@@ -22,3 +22,14 @@ Improvements:
 
 qdrant dashboard: http://127.0.0.1:6333/dashboard#/collections
 
+8) switched to groq for speed (this is because groq runs on LPUs not GPUs)
+
+9) added chat memory, while conversations were being stored in mongo, they werent being used in the actual prompt that got sent to the llm
+
+10)formalizing the responses so that technical language doesnt get shown to the user (if it doesnt have relevant info, it just says that the info isnt available)
+
+11)query augmentation: we combine both previous message and previous answer to form a better search query. 
+
+10) some vague questions like "why is that?" werent being answered because it just doesnt have enough information, this happened because the hisotry was only being used after retrieval
+so when we asked vague questions, qdrant also looks for vague stuff (it wont know the country we are asking about). So we use history before retrieval aswell, we provide history along with
+search queries to improve the quality of search query

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from llama_index.core.prompts import PromptTemplate
 from dotenv import load_dotenv
 from qdrant_client import QdrantClient
-from google import genai
+from groq import Groq
 import threading
 
 
@@ -16,7 +16,7 @@ import threading
 #initializing
 load_dotenv()
 
-genai_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
 
 app = Flask(__name__)
@@ -141,33 +141,43 @@ QUESTION:
 ANSWER:
 """)
 
-def ask_llm(question, context):
-    prompt = qa_template.format(
-        context_str=context,
-        query_str=question
-    )
+def ask_llm(question, context, history=None):
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a helpful assistant. Answer using ONLY the provided context. "
+                "Be concise and conversational. "
+                "If you don't have enough information to answer, say something natural like "
+                "'I don't have information on that' or 'I'm not sure about that' — "
+                "never mention 'context', 'provided context', or any technical terms to the user."
+            )
+        }
+    ]
+
+    for turn in (history or [])[-10:]:
+        messages.append({
+            "role": turn["role"],
+            "content": turn["content"]
+        })
+
+    messages.append({
+        "role": "user",
+        "content": f"Context:\n{context}\n\nQuestion: {question}"
+    })
 
     for attempt in range(2):
         try:
-            response = genai_client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=prompt
+            response = groq_client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=messages
             )
-
-            if hasattr(response, "text") and response.text:
-                return response.text.strip()
-
-            if hasattr(response, "candidates") and response.candidates:
-                parts = response.candidates[0].content.parts
-                if parts:
-                    return parts[0].text.strip()
-
-            return "No response."
+            return response.choices[0].message.content.strip()
 
         except Exception as e:
             err = str(e)
-            print(f"Gemini error (attempt {attempt+1}):", err)
-            if "429" in err or "RESOURCE_EXHAUSTED" in err:
+            print(f"Groq error (attempt {attempt+1}):", err)
+            if "429" in err or "rate_limit" in err.lower():
                 if attempt == 0:
                     import time; time.sleep(5)
                     continue
@@ -265,10 +275,19 @@ def chat():
 
     append_history(session_id, bot_id, "user", question)
 
-    retrieved = retrieve_context(bot_id, question)
+    history = get_history(session_id, bot_id)
+
+    # augment short/vague follow-up questions with recent history before searching Qdrant
+    search_query = question
+    if len(question.split()) <= 8 and history:
+        last_turns = history[-4:]
+        history_snippet = " ".join(t["content"] for t in last_turns)
+        search_query = f"{history_snippet} {question}"
+
+    retrieved = retrieve_context(bot_id, search_query)
     context = build_context(retrieved)
 
-    answer = ask_llm(question, context)
+    answer = ask_llm(question, context, history)
 
     if not retrieved:
         return jsonify({
