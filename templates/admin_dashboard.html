@@ -200,7 +200,10 @@
                 <img src="{{ url_for('static', filename='mit.png') }}" alt="M-IT Services">
                 <div class="logo-text">M-IT Bot Studio</div>
             </div>
-            <h1>Admin Dashboard <span class="count-badge">{{ data|length }} bots</span></h1>
+            <div style="display:flex;align-items:center;gap:16px;">
+                <h1>Admin Dashboard <span class="count-badge">{{ data|length }} bots</span></h1>
+                <a href="/create-bot" style="display:inline-block;padding:10px 22px;background:linear-gradient(135deg,#0ea5e9,#0284c7);color:white;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px;box-shadow:0 4px 12px rgba(14,165,233,0.3);">+ Create Bot</a>
+            </div>
         </div>
         
         <div class="table-wrapper">
@@ -215,37 +218,34 @@
                     </tr>
                 </thead>
                 <tbody>
-                    {% if data %}
-                        {% for bot in data %}
-                        <tr>
-                            <td class="bot-id">#{{ bot.bot_id[:8] }}</td>
-                            <td class="company-name">{{ bot.name }}</td>
-                            <td class="bot-link">
-                                <a href="/bot/{{ bot.bot_id }}" target="_blank">
-                                    {{ bot.start_url[:40] }}{% if bot.start_url|length > 40 %}...{% endif %}
-                                </a>
-                            </td>
-                            <td></td>
-                            <td class="date-cell">
-                                {% if bot.created_at %}
-                                    {{ bot.created_at.strftime('%Y-%m-%d') }}
-                                {% else %}
-                                    N/A
-                                {% endif %}
-                            </td>
-                        </tr>
-                        {% endfor %}
-                    {% else %}
-                    <tr>
-                        {{bot.start_url}}
-                    </tr>
-                        <tr>
-                            <td colspan="4" class="empty-message">
-                                No bots found. Create your first bot to get started.
-                            </td>
-                        </tr>
-                    {% endif %}
-                </tbody>
+                {% if data %}
+                {% for bot in data %}
+                <tr>
+                    <td class="bot-id">#{{ bot.bot_id[:8] }}</td>
+                    <td class="company-name">{{ bot.name }}</td>
+                    <td class="bot-link">
+                        <a href="/bot/{{ bot.bot_id }}" target="_blank">
+                            {% if bot.start_url %}{{ bot.start_url[:40] }}{% if bot.start_url|length > 40 %}...{% endif %}{% else %}N/A{% endif %}
+                        </a>
+                    </td>
+                    <td></td>
+                    <td class="date-cell">
+                        {% if bot.created_at %}
+                            {{ bot.created_at.strftime('%Y-%m-%d') }}
+                        {% else %}
+                            N/A
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            {% else %}
+                <tr>
+                    <td colspan="5" class="empty-message">
+                        No bots found. Create your first bot to get started.
+                    </td>
+                </tr>
+            {% endif %}
+</tbody>
             </table>
         </div>
         

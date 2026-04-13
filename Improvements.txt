@@ -1,0 +1,24 @@
+Improvements:
+
+1)switched it from a locally run llm (llama) to gemini 
+
+2) switched from  vector indexing(faiss) to an actual distributed vector db (qdrantdb)
+- in faiss you didn't have persistence because data wass stored in memory and would disappear once app is closed
+- theres no metadata support in faiss(extra information that each embedding has like source, botid etc)
+- since we are creating multiple bot, each bot would need its own collection of data, faiss did not provide this
+
+3)we reduced the page limit from 200 to 40
+-200 pages causes too much noise, many unnecessary pages might be read and would only confuse the llm because of duplicates and useless data
+
+4)sitemap feature already existed
+
+5) added deduplication, so if a page was already visited, we put it into a "visited" set
+
+6)created a scoring method that prioritized important pages like home, about and all that 
+
+7)also avoids scraping unnecessary stuff like non-text stuff like jpgs or some pdfs
+
+
+
+qdrant dashboard: http://127.0.0.1:6333/dashboard#/collections
+

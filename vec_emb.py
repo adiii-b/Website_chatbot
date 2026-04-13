@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import uuid
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from datetime import datetime
@@ -9,6 +10,11 @@ import gridfs
 from io import BytesIO
 import os
 from dotenv import load_dotenv
+from qdrant_client import QdrantClient
+from qdrant_client.models import VectorParams, Distance, PointStruct
+
+qdrant = QdrantClient(url="http://127.0.0.1:6333", timeout=120)
+
 load_dotenv()
 # OUTDIR = Path("embedded")
 MODEL_NAME = "all-MiniLM-L6-v2"
@@ -84,9 +90,7 @@ def build_ids_meta(chunks, texts, bot_id: str):
         if isinstance(item, dict):
             meta_obj = item.get("meta", {})
             cid = meta_obj.get("id") or item.get("id") or item.get("path")
-        if not cid:
-            cid = f"{bot_id}_chunk_{i}"
-        cid = str(cid)
+        cid = str(uuid.uuid4())
         if cid in seen:
             cid = f"{cid}_{i}"
         seen.add(cid)
@@ -118,78 +122,7 @@ def normalize_embeddings(emb):
     emb = emb / norms
     return emb.astype("float32")
 
-def save_single_bundle( emb: np.ndarray, ids: list, meta: list,
-                       bot_id: str,
-                       mongo_uri: str = MONGO_URI, mongo_db: str = MONGO_DBNAME,
-                       bundle_id: str | None = None):
-    if bundle_id is None:
-        bundle_id = f"emb_{bot_id}"
-
-    # outdir.mkdir(parents=True, exist_ok=True)
-    # bundle_path = outdir / f"{bundle_id}.npz"
-
-    # np.savez_compressed(bundle_path, embeddings=emb, ids=np.array(ids, dtype=object), meta=np.array(meta, dtype=object))
-    # print(f"Saved single compressed bundle -> {bundle_path}")
-
-    bio = BytesIO()
-    np.savez_compressed(bio, embeddings=emb, ids=np.array(ids, dtype=object), meta=np.array(meta, dtype=object))
-    bio.seek(0)
-    data_bytes = bio.read()
-
-    client = MongoClient(mongo_uri)
-    db = client[mongo_db]
-    bundles = db[MONGO_SINGLE_COLLECTION]
-
-    approx_doc_overhead = 1024
-    if len(data_bytes) + approx_doc_overhead < (16 * 1024 * 1024):
-        try:
-            bundles.replace_one(
-                {"_id": bundle_id},
-                {
-                    "_id": bundle_id,
-                    "bot_id": bot_id,
-                    "created_at": datetime.utcnow(),
-                    "bundle_bytes": data_bytes,
-                    "ids": ids,
-                    "meta": meta,
-                    "count": len(ids),
-                },
-                upsert=True,
-            )
-            print(f"Inserted/updated single bundle document in {mongo_db}.{MONGO_SINGLE_COLLECTION} (inline) for bot {bot_id}.")
-        except PyMongoError as e:
-            print("Failed to store inline bundle document in MongoDB:", repr(e))
-    else:
-        try:
-            fs = gridfs.GridFS(db)
-            existing = bundles.find_one({"_id": bundle_id})
-            if existing and existing.get("gridfs_id"):
-                try:
-                    fs.delete(existing["gridfs_id"])
-                except Exception:
-                    pass
-
-
-            gridfs_id = fs.put(data_bytes, uploaded_at=datetime.utcnow())
-            bundles.replace_one(
-                {"_id": bundle_id},
-                {
-                    "_id": bundle_id,
-                    "bot_id": bot_id,
-                    "created_at": datetime.utcnow(),
-                    "gridfs_id": gridfs_id,
-                    "ids": ids,
-                    "meta": meta,
-                    "count": len(ids),
-                    "note": "bundle stored in GridFS due to size"
-                },
-                upsert=True,
-            )
-            print(f"Bundle stored into GridFS (id: {gridfs_id}) for bot {bot_id}.")
-        except PyMongoError as e:
-            print("Failed to store bundle in GridFS / MongoDB:", repr(e))
-    client.close()
-
+    
 def main_for_bot(bot_id: str):
     chunks = load_chunks_from_mongo(bot_id=bot_id)
     texts = build_texts(chunks)
@@ -201,7 +134,8 @@ def main_for_bot(bot_id: str):
     emb_norm = normalize_embeddings(embeddings)
     print("Embeddings normalized.")
 
-    save_single_bundle( emb_norm, ids, meta, bot_id=bot_id)
+    store_in_qdrant(emb_norm, ids, meta, bot_id)
+    
 
 def run_embedding_for_bot(bot_id: str):
     return main_for_bot(bot_id)
@@ -213,3 +147,42 @@ def run_embedding_for_bot(bot_id: str):
 #         sys.exit(1)
 #     bot_id_cli = sys.argv[1]
 #     main_for_bot(bot_id_cli)
+
+
+def store_in_qdrant(embeddings, ids, meta, bot_id):
+    collection_name = f"bot_{bot_id}"
+
+    dim = embeddings.shape[1]
+
+    # Create collection (delete first if exists)
+    existing = [c.name for c in qdrant.get_collections().collections]
+    if collection_name in existing:
+        qdrant.delete_collection(collection_name)
+
+    qdrant.create_collection(
+        collection_name=collection_name,
+        vectors_config=VectorParams(
+            size=dim,
+            distance=Distance.COSINE
+        )
+    )
+
+    points = [
+        PointStruct(
+            id=ids[i],
+            vector=embeddings[i].tolist(),
+            payload={
+                "text": meta[i].get("text", ""),
+                "source": meta[i].get("source", ""),
+                "bot_id": bot_id
+            }
+        )
+        for i in range(len(ids))
+    ]
+
+    qdrant.upsert(
+        collection_name=collection_name,
+        points=points
+    )
+
+    print(f"✅ Stored {len(points)} embeddings in Qdrant ({collection_name})")
