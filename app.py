@@ -1,14 +1,13 @@
-from flask import Flask, render_template, jsonify, request, url_for, session, flash, redirect
+from flask import Flask, render_template, jsonify, request, url_for, session, flash, redirect, Response, stream_with_context
 import os, re, json, uuid
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from pymongo import MongoClient
 import gridfs
 from datetime import UTC, datetime
-from llama_index.core.prompts import PromptTemplate
 from dotenv import load_dotenv
 from qdrant_client import QdrantClient
-from google import genai
+from openai import OpenAI
 import threading
 
 
@@ -16,7 +15,7 @@ import threading
 #initializing
 load_dotenv()
 
-genai_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+local_client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
 
 
 app = Flask(__name__)
@@ -37,14 +36,14 @@ qdrant = QdrantClient(url="http://127.0.0.1:6333")
 
 
 MODEL_NAME = "all-MiniLM-L6-v2"
-TOP_K = 3
+TOP_K = 2
 CONFIDENCE_THRESHOLD = 0.35
 
 SEMANTIC_CACHE_THRESHOLD = 0.90
 MAX_CACHE_CANDIDATES = 50
 MAX_HISTORY_TURNS = 120
 MAX_HISTORY_CHARS = 8000
-MAX_CONTEXT_CHARS = 12000
+MAX_CONTEXT_CHARS = 4000
 
 #embedding
 embedder = SentenceTransformer(MODEL_NAME)
@@ -127,52 +126,30 @@ def append_history(session_id, bot_id, role, content):
         upsert=True
     )
 
-#prompt
-qa_template = PromptTemplate("""
-You are a helpful assistant.
-Answer using ONLY the provided context.
-
-CONTEXT:
-{context_str}
-
-QUESTION:
-{query_str}
-
-ANSWER:
-""")
-
-def ask_llm(question, context):
-    prompt = qa_template.format(
-        context_str=context,
-        query_str=question
-    )
-
-    for attempt in range(2):
-        try:
-            response = genai_client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=prompt
+def ask_llm_stream(question, context, history=None):
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Answer using only the information below. Be brief and natural. "
+                "If the answer isn't there, say 'I don't have that information.'"
             )
+        }
+    ]
 
-            if hasattr(response, "text") and response.text:
-                return response.text.strip()
+    for turn in (history or [])[-4:]:
+        messages.append({"role": turn["role"], "content": turn["content"]})
 
-            if hasattr(response, "candidates") and response.candidates:
-                parts = response.candidates[0].content.parts
-                if parts:
-                    return parts[0].text.strip()
+    messages.append({
+        "role": "user",
+        "content": f"Info:\n{context}\n\nQuestion: {question}"
+    })
 
-            return "No response."
-
-        except Exception as e:
-            err = str(e)
-            print(f"Gemini error (attempt {attempt+1}):", err)
-            if "429" in err or "RESOURCE_EXHAUSTED" in err:
-                if attempt == 0:
-                    import time; time.sleep(5)
-                    continue
-                return "The AI service is temporarily rate-limited. Please try again in a moment."
-            return "Error generating response."
+    return local_client.chat.completions.create(
+        model="llama3",
+        messages=messages,
+        stream=True
+    )
 
 # routes
 @app.route("/")
@@ -265,33 +242,51 @@ def chat():
 
     append_history(session_id, bot_id, "user", question)
 
-    retrieved = retrieve_context(bot_id, question)
-    context = build_context(retrieved)
+    history = get_history(session_id, bot_id)
 
-    answer = ask_llm(question, context)
+    search_query = question
+    if len(question.split()) <= 8 and history:
+        last_turns = history[-4:]
+        history_snippet = " ".join(t["content"] for t in last_turns)
+        search_query = f"{history_snippet} {question}"
+
+    retrieved = retrieve_context(bot_id, search_query)
 
     if not retrieved:
-        return jsonify({
-            "response": "I couldn't find relevant information.",
-            "session_id": session_id,
-            "bot_id": bot_id
-        })
+        def no_results():
+            yield f"data: {json.dumps({'token': 'I could not find relevant information.', 'session_id': session_id, 'bot_id': bot_id, 'done': False})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'bot_id': bot_id})}\n\n"
+        return Response(stream_with_context(no_results()), mimetype="text/event-stream")
 
-    append_history(session_id, bot_id, "assistant", answer)
+    context = build_context(retrieved)
+    llm_stream = ask_llm_stream(question, context, history)
 
-    chat_collection.insert_one({
-        "session_id": session_id,
-        "bot_id": bot_id,
-        "question": question,
-        "answer": answer,
-        "timestamp": datetime.now(UTC)
-    })
+    def generate():
+        full_answer = []
+        try:
+            for chunk in llm_stream:
+                token = chunk.choices[0].delta.content or ""
+                if token:
+                    full_answer.append(token)
+                    yield f"data: {json.dumps({'token': token, 'done': False, 'session_id': session_id, 'bot_id': bot_id})}\n\n"
 
-    return jsonify({
-        "response": answer,
-        "session_id": session_id,
-        "bot_id": bot_id
-    })
+            # Stream finished — save to DB
+            answer = "".join(full_answer)
+            append_history(session_id, bot_id, "assistant", answer)
+            chat_collection.insert_one({
+                "session_id": session_id,
+                "bot_id": bot_id,
+                "question": question,
+                "answer": answer,
+                "timestamp": datetime.now(UTC)
+            })
+        except Exception as e:
+            print("Streaming error:", e)
+            yield f"data: {json.dumps({'token': 'Error generating response.', 'done': False, 'session_id': session_id, 'bot_id': bot_id})}\n\n"
+        finally:
+            yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'bot_id': bot_id})}\n\n"
+
+    return Response(stream_with_context(generate()), mimetype="text/event-stream")
 
 # ---------------- RUN ----------------
 if __name__ == "__main__":
