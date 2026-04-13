@@ -156,10 +156,29 @@ def save_page_to_mongo(url: str, html: str, status_code: int, domain: str, bot_i
         logging.warning(f"Mongo upsert failed for {url}: {e}")
         return False
     
+def is_useful(url):
+    url = url.lower()
+
+    bad_patterns = [
+        r"/tag/",         # category/tag pages
+        r"/page/\d+",     # pagination
+        r"login",
+        r"signup",
+        r"mailto:",
+        r"#",
+    ]
+
+    return not any(re.search(p, url) for p in bad_patterns)
+    
+
+IMPORTANT = ["about", "course", "admission", "faq", "policy"]
+
+def score(url):
+    return sum(1 for k in IMPORTANT if k in url.lower())
 
 def crawl_site(start_url: str,
                dest_domain: str = None,
-               max_pages: int = 200,
+               max_pages: int = 40,
                render_js: bool = False,
                politeness: float = 1.0,
                force: bool = False,
@@ -182,7 +201,7 @@ def crawl_site(start_url: str,
     if sitemap_urls:
         logging.info(f"Seeding from sitemap with {len(sitemap_urls)} entries")
         for s in sitemap_urls:
-            if same_domain(s, domain):
+            if same_domain(s, domain) and is_useful(s):
                 to_visit.append(s)
 
     while to_visit and len(visited) < max_pages:
@@ -223,9 +242,21 @@ def crawl_site(start_url: str,
         try:
             soup = BeautifulSoup(html, "html.parser")
             anchors = [a.get("href") for a in soup.find_all("a", href=True)]
+            links = []
             for link in anchors:
                 norm = normalize_url(url, link)
-                if norm and same_domain(norm, domain) and norm not in visited and norm not in to_visit:
+                if norm:
+                    links.append(norm)
+
+            links = sorted(links, key=score, reverse=True)
+
+            for norm in links:
+                if (
+                    same_domain(norm, domain)
+                    and norm not in visited
+                    and norm not in to_visit
+                    and is_useful(norm)
+                ):
                     if re.search(r"\.(jpg|jpeg|png|gif|svg|pdf|zip|rar|mp4|mp3|woff|woff2|ttf)$", norm, flags=re.IGNORECASE):
                         continue
                     to_visit.append(norm)

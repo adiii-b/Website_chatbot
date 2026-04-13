@@ -1,340 +1,136 @@
-from flask import Flask, render_template, jsonify, request
-from pathlib import Path
-import os, re, json, time, uuid
-import faiss
+from flask import Flask, render_template, jsonify, request, url_for, session, flash, redirect
+import os, re, json, uuid
 import numpy as np
 from sentence_transformers import SentenceTransformer
-# import google.generativeai as genai
-# import google.genai as genai
 from pymongo import MongoClient
 import gridfs
-from datetime import datetime
-from temppy.collector import record_low_confidence
+from datetime import UTC, datetime
 from llama_index.core.prompts import PromptTemplate
-from io import BytesIO
-import jwt
 from dotenv import load_dotenv
-import requests
+from qdrant_client import QdrantClient
+from google import genai
+import threading
 
-load_dotenv() 
+
+
+#initializing
+load_dotenv()
+
+genai_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+
 
 app = Flask(__name__)
-app.secret_key =os.getenv("SECRET_KEY")
-# ---------- CONFIG ----------
-MONGO_URI=os.getenv("MONGO_URI")
-client = MongoClient(MONGO_URI)
-db = client["chat_bot_db"]
-app.config["SECRET_KEY"] =os.getenv("SECRET_KEY")
+app.secret_key = os.getenv("SECRET_KEY")
 
-chat_collection = db["chats"]              # logging of Q/A
-conversations = db["conversations"]        # persistent memory per session+bot
-bots_collection = db["bots"]               # bot definitions
+#DB
+MONGO_URI = os.getenv("MONGO_URI") or "mongodb://localhost:27017/"
+mongo_client = MongoClient(MONGO_URI)
+db = mongo_client["chat_bot_db"]
+
+chat_collection = db["chats"]
+conversations = db["conversations"]
+bots_collection = db["bots"]
 fs = gridfs.GridFS(db)
 
-OUTDIR = Path("embedded")
+#Qdrant
+qdrant = QdrantClient(url="http://127.0.0.1:6333")
+
+
 MODEL_NAME = "all-MiniLM-L6-v2"
 TOP_K = 3
-
-
-
-llama_cuda_url = "http://127.0.0.1:8000/v1/chat/completions"  
-# C:/Users/riyar/.lmstudio/models/lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf
-LM_MODEL = "local model"
-
-# build\bin\Release\llama-server.exe ^
-#   -m "C:\Users\riyar\.lmstudio\models\lmstudio-community\Meta-Llama-3.1-8B-Instruct-GGUF\Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" ^
-#   --port 8080 ^
-#   --ctx-size 12288 ^
-#   --threads 4
-
-
+CONFIDENCE_THRESHOLD = 0.35
 
 SEMANTIC_CACHE_THRESHOLD = 0.90
-MAX_CACHE_CANDIDATES = 50  
+MAX_CACHE_CANDIDATES = 50
 MAX_HISTORY_TURNS = 120
 MAX_HISTORY_CHARS = 8000
 MAX_CONTEXT_CHARS = 12000
 
-CONFIDENCE_THRESHOLD = 0.35
-
-# ---------- EMBEDDER ----------
+#embedding
 embedder = SentenceTransformer(MODEL_NAME)
 
 def embed_query(q: str) -> np.ndarray:
     vec = embedder.encode([q], convert_to_numpy=True).astype("float32")
-    faiss.normalize_L2(vec)
-    return vec
+    norm = np.linalg.norm(vec, axis=1, keepdims=True)
+    norm[norm == 0] = 1.0
+    return vec / norm
 
-def find_semantic_cached_answer(bot_id: str, question: str):
-
-    q_vec = embed_query(question)[0]
-
-    # fetch recent answered questions for this bot
-    past_chats = list(
-        chat_collection.find(
-            {
-                "bot_id": bot_id,
-                "question_embedding": {"$exists": True},
-                "low_confidence": {"$ne": True}  # optional safety
-            },
-            {
-                "answer": 1,
-                "question_embedding": 1
-            }
-        )
-        .sort("timestamp", -1)
-        .limit(MAX_CACHE_CANDIDATES)
-    )
-
-    best_score = 0.0
-    best_answer = None
-
-    for chat in past_chats:
-        emb = np.array(chat["question_embedding"], dtype="float32")
-        score = float(np.dot(q_vec, emb))  # cosine similarity (already normalized)
-
-        if score > best_score:
-            best_score = score
-            best_answer = chat["answer"]
-
-    if best_score >= SEMANTIC_CACHE_THRESHOLD:
-        return best_answer, best_score
-
-    return None, best_score
-
-
-
-def _row_text(meta_obj):
-    if isinstance(meta_obj, dict):
-        return meta_obj.get("text") or meta_obj.get("preview") or meta_obj.get("source_title") or ""
-    try:
-        return str(meta_obj)
-    except Exception:
-        return ""
-
-def load_embeddings_from_bundle(mongo_uri: str,
-                                mongo_db: str,
-                                bundle_coll: str = "bundles",
-                                bundle_id: str = "all_embeddings"):
-    """
-    Load embeddings, ids and meta from a single-bundle document stored in MongoDB.
-    Returns dict: ok, EMB_MATRIX, IDS, META, CORPUS_TEXTS, error
-    """
-    client_local = None
-    try:
-        client_local = MongoClient(mongo_uri)
-        db_local = client_local[mongo_db]
-        coll = db_local[bundle_coll]
-
-        doc = coll.find_one({"_id": bundle_id})
-        if not doc:
-            return {"ok": False, "error": f"bundle {bundle_id} not found in {mongo_db}.{bundle_coll}"}
-
-        data_bytes = None
-
-        if "bundle_bytes" in doc and doc.get("bundle_bytes") is not None:
-            data_bytes = bytes(doc["bundle_bytes"])
-        elif doc.get("gridfs_id"):
-            try:
-                fs_local = gridfs.GridFS(db_local)
-                gridfs_id = doc["gridfs_id"]
-                f = fs_local.get(gridfs_id)
-                data_bytes = f.read()
-            except Exception as e:
-                return {"ok": False, "error": f"Error reading GridFS id {doc.get('gridfs_id')}: {e}"}
-        else:
-            return {"ok": False, "error": "No bundle_bytes or gridfs_id found in bundle document"}
-
-        if not data_bytes:
-            return {"ok": False, "error": "Bundle contained no bytes"}
-
-        try:
-            bio = BytesIO(data_bytes)
-            npz = np.load(bio, allow_pickle=True)
-        except Exception as e:
-            return {"ok": False, "error": f"Failed to load npz from bytes: {e}"}
-
-        if "embeddings" not in npz:
-            return {"ok": False, "error": "npz missing 'embeddings' array"}
-        embeddings = np.asarray(npz["embeddings"], dtype="float32")
-        if embeddings.ndim == 1:
-            embeddings = embeddings.reshape(1, -1)
-
-        ids = []
-        meta = []
-        if "ids" in npz:
-            try:
-                raw_ids = npz["ids"]
-                ids = [str(x) for x in raw_ids.tolist()]
-            except Exception:
-                ids = [str(x) for x in npz["ids"]]
-        if "meta" in npz:
-            raw_meta = npz["meta"]
-            try:
-                meta = raw_meta.tolist()
-            except Exception:
-                meta = [m for m in raw_meta]
-
-        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        EMB_MATRIX = embeddings / norms
-
-        META_FROM_MONGO = meta
-        IDS_FROM_MONGO = ids[: EMB_MATRIX.shape[0]]
-        CORPUS_TEXTS = [_row_text(m) for m in META_FROM_MONGO[: EMB_MATRIX.shape[0]]]
-
-        return {
-            "ok": True,
-            "EMB_MATRIX": EMB_MATRIX,
-            "IDS": IDS_FROM_MONGO,
-            "META": META_FROM_MONGO,
-            "CORPUS_TEXTS": CORPUS_TEXTS
-        }
-
-    except Exception as e:
-        return {"ok": False, "error": f"unexpected error: {e}"}
-    finally:
-        try:
-            if client_local:
-                client_local.close()
-        except Exception:
-            pass
-
-# ---------- PER-BOT EMBEDDING CACHE ----------
-BOT_EMB_CACHE = {}   # bot_id -> dict(EMB_MATRIX, IDS, META, CORPUS_TEXTS)
-
-def ensure_bot_embeddings_loaded(bot_id: str):
-    """
-    Load embeddings for a bot_id from Mongo 'bundles' (bundle_id=f'emb_{bot_id}')
-    and cache them in memory.
-    """
-    if bot_id in BOT_EMB_CACHE:
-        return BOT_EMB_CACHE[bot_id]
-
-    bundle_id = f"emb_{bot_id}"
-    res = load_embeddings_from_bundle(MONGO_URI, db.name, bundle_coll="bundles", bundle_id=bundle_id)
-    if not res.get("ok"):
-        raise RuntimeError(f"No embeddings found for this bot (bot_id={bot_id}): {res.get('error')}")
-
-    BOT_EMB_CACHE[bot_id] = {
-        "EMB_MATRIX": res["EMB_MATRIX"],
-        "IDS": res["IDS"],
-        "META": res["META"],
-        "CORPUS_TEXTS": res["CORPUS_TEXTS"],
-    }
-    return BOT_EMB_CACHE[bot_id]
-
-# ---------- RETRIEVAL ----------
+#retrieval
 def retrieve_context(bot_id: str, q: str, k: int = TOP_K):
-    """
-    Retrieve top-k chunks for a given bot_id using its embeddings.
-    """
-    bot_data = ensure_bot_embeddings_loaded(bot_id)
-    EMB_MATRIX = bot_data["EMB_MATRIX"]
-    IDS_FROM_MONGO = bot_data["IDS"]
-    CORPUS_TEXTS = bot_data["CORPUS_TEXTS"]
+    query_vec = embed_query(q)[0].tolist()
 
-    vec = embed_query(q)
-    qv = vec[0].astype("float32")
-    sims = EMB_MATRIX.dot(qv)
+    try:
+        results = qdrant.query_points(
+            collection_name=f"bot_{bot_id}",
+            query=query_vec,
+            limit=k,
+            with_payload=True
+        )
+    except Exception as e:
+        print("Qdrant search failed:", e)
+        return []
 
-    results = []
-    if k >= sims.shape[0]:
-        top_idx = np.argsort(-sims)
-    else:
-        top_idx = np.argpartition(-sims, k - 1)[:k]
-        top_idx = top_idx[np.argsort(-sims[top_idx])]
+    output = []
 
-    for idx in top_idx:
-        score = float(sims[idx])
-        text = CORPUS_TEXTS[idx]
-        results.append({"id": IDS_FROM_MONGO[idx], "score": score, "text": text, "idx": int(idx)})
+    points = getattr(results, "points", results)
 
-    return results
+    for r in points:
+        payload = r.payload or {}
+        output.append({
+            "id": str(r.id),
+            "score": r.score,
+            "text": payload.get("text", "[No content]")
+        })
+
+    return output
 
 def build_context(results, max_chars: int = MAX_CONTEXT_CHARS):
-    blocks = []
-    total = 0
-    seen = set()
+    blocks, total, seen = [], 0, set()
+
     for r in results:
         if r["id"] in seen:
             continue
         seen.add(r["id"])
-        block = f"[{r['id']}] {r['text']}"
+
+        block = f"{r['text']}"
         if total + len(block) > max_chars:
             break
+
         blocks.append(block)
         total += len(block)
+
     return "\n\n".join(blocks)
 
-# ---------- MEMORY ----------
+#memory
 def _now_ts():
-    return datetime.utcnow().isoformat()
+    return datetime.now(UTC).isoformat()
 
 def create_session_id():
-    return str(uuid.uuid4())  
-def get_history(session_id: str, bot_id: str):
-    doc = conversations.find_one({"session_id": session_id, "bot_id": bot_id})
-    if not doc:
-        return []
-    return doc.get("history", [])
+    return str(uuid.uuid4())
 
-def append_history(session_id: str, bot_id: str, role: str, content: str):
-    now = _now_ts()
+def get_history(session_id, bot_id):
+    doc = conversations.find_one({"session_id": session_id, "bot_id": bot_id})
+    return doc.get("history", []) if doc else []
+
+def append_history(session_id, bot_id, role, content):
     conversations.update_one(
         {"session_id": session_id, "bot_id": bot_id},
         {
             "$setOnInsert": {"session_id": session_id, "bot_id": bot_id},
-            "$push": {"history": {"role": role, "content": content, "ts": now}}
+            "$push": {
+                "history": {
+                    "$each": [{"role": role, "content": content, "ts": _now_ts()}],
+                    "$slice": -20
+                }
+            }
         },
         upsert=True
     )
-    conversations.update_one(
-        {"session_id": session_id, "bot_id": bot_id},
-        {"$push": {"history": {"$each": [], "$slice": -MAX_HISTORY_TURNS}}}
-    )
 
-def trim_history_for_prompt(history):
-    if not history:
-        return history
-    total = sum(len(h.get("content", "")) for h in history)
-    if total <= MAX_HISTORY_CHARS and len(history) <= MAX_HISTORY_TURNS:
-        return history[-MAX_HISTORY_TURNS:]
-    trimmed = []
-    total = 0
-    for h in reversed(history):
-        c = h.get("content") or ""
-        if total + len(c) > MAX_HISTORY_CHARS and len(trimmed) >= 1:
-            break
-        trimmed.append(h)
-        total += len(c)
-        if len(trimmed) >= MAX_HISTORY_TURNS:
-            break
-    return list(reversed(trimmed))
-
-def get_previous_user_question_from_history(history):
-    if not history:
-        return ""
-    for h in reversed(history):
-        if h.get("role") == "user" and h.get("content") and h.get("content").strip():
-            return h.get("content").strip()
-    return ""
-
-def is_greeting(text: str):
-    if not text:
-        return False
-    t = text.lower().strip()
-    GREETINGS = {"hi", "hello", "hey", "hii", "hii!", "hiya",
-                 "good morning", "good afternoon", "good evening"}
-    return t in GREETINGS
-
-# ---------- Prompt Template ----------
-qa_template = PromptTemplate(
-"""
-
+#prompt
+qa_template = PromptTemplate("""
 You are a helpful assistant.
 Answer using ONLY the provided context.
-Be clear and concise.
 
 CONTEXT:
 {context_str}
@@ -343,412 +139,45 @@ QUESTION:
 {query_str}
 
 ANSWER:
-"""
-)
+""")
 
-def ask_llmstudio_with_history(question: str, context: str, history: list, previous_question: str):
-    history = trim_history_for_prompt(history)
-    hist_blocks = []
-    for h in history:
-        role = h.get("role", "user")
-        hist_blocks.append(f"{role.upper()}: {h.get('content')}")
-
-    history_text = "\n".join(hist_blocks) if hist_blocks else "(no prior conversation)"
-    prev_q_text = previous_question.strip() if previous_question else "(none)"
-
-    context_str = (
-        f"Previous user question: {prev_q_text}\n\n"
-        f"History summary:\n{history_text}\n\n"
-        f"Retrieved context:\n{context}"
-    )
-
+def ask_llm(question, context):
     prompt = qa_template.format(
-        context_str=context_str,
+        context_str=context,
         query_str=question
     )
 
-    payload = {
-    "model": LM_MODEL,
-    "messages": [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. Answer ONLY in plain natural language. Do NOT return JSON. Do NOT call functions."
-        },
-        {"role": "user", "content": prompt}
-    ],
-    "temperature": 0.2,
-    "tools": [],          # 🔥 disables tool calling
-    "tool_choice": "none" # 🔥 forces text output
-}
-    r = requests.post(llama_cuda_url, json=payload)
-    r.raise_for_status()
+    for attempt in range(2):
+        try:
+            response = genai_client.models.generate_content(
+                model="gemini-2.0-flash",
+                contents=prompt
+            )
 
-    txt = r.json()["choices"][0]["message"]["content"].strip()
+            if hasattr(response, "text") and response.text:
+                return response.text.strip()
 
+            if hasattr(response, "candidates") and response.candidates:
+                parts = response.candidates[0].content.parts
+                if parts:
+                    return parts[0].text.strip()
 
-    return {"answer": txt, "sources": []}, txt
+            return "No response."
 
-    # m = re.search(r"\{.*\}", txt, flags=re.S)
-    # if m:
-    #     try:
-    #         return json.loads(m.group(0)), txt
-    #     except Exception:
-    #         pass
+        except Exception as e:
+            err = str(e)
+            print(f"Gemini error (attempt {attempt+1}):", err)
+            if "429" in err or "RESOURCE_EXHAUSTED" in err:
+                if attempt == 0:
+                    import time; time.sleep(5)
+                    continue
+                return "The AI service is temporarily rate-limited. Please try again in a moment."
+            return "Error generating response."
 
-    # used = sorted(set(re.findall(r"\[([^\]]+)\]", txt)))
-    # return {"answer": txt, "sources": used}, txt
-
-# ---------- ROUTES ----------
+# routes
 @app.route("/")
 def home():
-    if not session.get("admin_logged_in"):
-        return redirect(url_for("admin_login"))
-    # generic entry; frontend will inspect URL/query to decide mode
     return render_template("landing_page.html")
-
-@app.route("/admin/dashboard")
-def admin_dashboard():
-    if not session.get("admin_logged_in"):
-        return redirect(url_for("admin_login"))
-    data=list(bots_collection.find())
-    return render_template("admin_dashboard.html",data=data)
-
-@app.route("/bot/<bot_id>")
-def bot_page(bot_id):
-    """
-    Public-facing URL for a specific bot.
-    We serve the same chat.html - frontend reads bot_id from the path.
-    """
-    bot = bots_collection.find_one({"bot_id":bot_id})
-    name = bot.get("name")
-    tagline = bot.get("tagline")
-    return render_template("chat.html",name =name,tagline = tagline)
-
-
-
-
-# ---- BOT MANAGEMENT ----
-def create_bot_record(start_url: str, name: str, tagline:str | None = None):
-    bot_id = str(uuid.uuid4())
-    bot_doc = {
-        "bot_id": bot_id,
-        "name": name or f"Bot for {start_url}",
-        "start_url": start_url,
-        "created_at": datetime.utcnow(),
-        "tagline":tagline,
-        "status": "created"
-    }
-    bots_collection.insert_one(bot_doc)
-    return bot_doc
-
-from scrapper import crawl_site
-from chunker import run_chunking_for_bot
-from vec_emb import run_embedding_for_bot
-from flask import Flask, render_template, jsonify, request, url_for
-
-@app.route("/create-bot", methods=["POST"])
-def create_bot():
-    if not session.get("admin_logged_in"):
-        return redirect(url_for("admin_login"))
-    """
-    Client-facing endpoint:
-      body: { "start_url": "...", "name": "Optional", "max_pages": int, "render_js": bool, "force": bool }
-    Runs crawl -> chunk -> embedding synchronously for that URL.
-    """
-    body = request.json or {}
-    start_url = body.get("start_url")
-    if not start_url:
-        return jsonify({"error": "start_url is required"}), 400
-
-    name = body.get("name")
-    tagline = body.get("tagline")
-    max_pages = int(body.get("max_pages", 1000000))
-    render_js = bool(body.get("render_js", False))
-    force = bool(body.get("force", False))
-
-    bot_doc = create_bot_record(start_url, name, tagline)
-    bot_id = bot_doc["bot_id"]
-
-    # UPDATE status
-    bots_collection.update_one({"bot_id": bot_id}, {"$set": {"status": "crawling"}})
-
-    # 1) crawl pages for this bot
-    saved_pages = crawl_site(
-        start_url=start_url,
-        dest_domain=None,
-        max_pages=max_pages,
-        render_js=render_js,
-        politeness=1.0,
-        force=force,
-        bot_id=bot_id
-    )
-
-    # 2) chunk
-    bots_collection.update_one({"bot_id": bot_id}, {"$set": {"status": "chunking"}})
-    run_chunking_for_bot(bot_id)
-
-    # 3) embed
-    bots_collection.update_one({"bot_id": bot_id}, {"$set": {"status": "embedding"}})
-    run_embedding_for_bot(bot_id)
-
-    bots_collection.update_one(
-        {"bot_id": bot_id},
-        {"$set": {"status": "ready", "last_trained_at": datetime.utcnow()}}
-    )
-
-    # clear cached embeddings if any
-    BOT_EMB_CACHE.pop(bot_id, None)
-
-    # 🔗 generate shareable link for this bot (pretty URL: /bot/<bot_id>)
-    share_url = url_for("bot_page", bot_id=bot_id, _external=True)
-
-    return jsonify({
-        "status": "ok",
-        "bot_id": bot_id,
-        "saved_pages": len(saved_pages),
-        "message": "Bot created and trained successfully.",
-        "share_url": share_url
-    })
-
-@app.route("/bots/<bot_id>", methods=["GET"])
-def get_bot(bot_id):
-    bot = bots_collection.find_one({"bot_id": bot_id}, {"_id": 0})
-    if not bot:
-        return jsonify({"error": "Bot not found"}), 404
-    return jsonify(bot)
-
-# ---- CHAT ----
-@app.route("/chat", methods=["POST"])
-def chat():
-    payload = request.json or {}
-    qa_input = payload.get("message", "")
-    session_id = payload.get("session_id")
-    bot_id = payload.get("bot_id")  # 🔥 REQUIRED for multi-bot
-
-    if not bot_id:
-        return jsonify({"error": "bot_id is required"}), 400
-
-    bot = bots_collection.find_one({"bot_id": bot_id})
-    if not bot:
-        return jsonify({"error": "Invalid bot_id"}), 404
-
-    if not session_id:
-        session_id = create_session_id()
-    if not qa_input or not qa_input.strip():
-        return jsonify({"response": "Please ask a question.", "session_id": session_id, "bot_id": bot_id})
-
-    if is_greeting(qa_input):
-        answer = "Hi, how are you? How can I help you today?"
-        append_history(session_id, bot_id, "user", qa_input)
-        append_history(session_id, bot_id, "assistant", answer)
-        chat_collection.insert_one({
-            "session_id": session_id,
-            "bot_id": bot_id,
-            "FAQ": qa_input,
-            "answer": answer,
-            "timestamp": datetime.utcnow()
-        })
-        return jsonify({"response": answer, "session_id": session_id, "bot_id": bot_id})
-
-    # 🔁 Semantic Answer Cache check
-    cached_answer, cache_score = find_semantic_cached_answer(bot_id, qa_input)
-
-    if cached_answer:
-        append_history(session_id, bot_id, "user", qa_input)
-        append_history(session_id, bot_id, "assistant", cached_answer)
-
-        chat_collection.insert_one({
-            "session_id": session_id,
-            "bot_id": bot_id,
-            "FAQ": qa_input,
-            "answer": cached_answer,
-            "timestamp": datetime.utcnow(),
-            "semantic_cache_hit": True,
-            "semantic_similarity": cache_score
-        })
-
-        return jsonify({
-            "response": cached_answer,
-            "session_id": session_id,
-            "bot_id": bot_id,
-            "semantic_cache_hit": True
-        })
-
-
-    history = get_history(session_id, bot_id)
-    previous_user_question = get_previous_user_question_from_history(history)
-
-    # 2) append current user message
-    append_history(session_id, bot_id, "user", qa_input)
-    history = get_history(session_id, bot_id)
-
-    # 3) retrieval for this bot
-    try:
-        retrieved = retrieve_context(bot_id, qa_input)
-        context = build_context(retrieved, max_chars=MAX_CONTEXT_CHARS)
-    except Exception as e:
-        context = ""
-        retrieved = []
-        print("Retrieval error:", e)
-
-    # 4) LLM answer
-    try:
-        answer_obj, raw_text = ask_llmstudio_with_history(qa_input, context, history, previous_user_question)
-        answer = answer_obj.get("answer") if isinstance(answer_obj, dict) else str(raw_text)
-        if not answer:
-            answer = raw_text
-    except Exception as e:
-        answer = f"Error: {str(e)}"
-        answer_obj = {"answer": answer, "sources": []}
-
-    # 5) confidence logic
-    try:
-        top_score = max((r.get("score", 0.0) for r in retrieved), default=0.0)
-        scores_list = sorted([r.get("score", 0.0) for r in retrieved], reverse=True)[:3]
-        avg_top3 = float(np.mean(scores_list)) if scores_list else 0.0
-    except Exception:
-        top_score = 0.0
-        avg_top3 = 0.0
-
-    normalized_answer = (answer or "").strip()
-    sources = []
-    if isinstance(answer_obj, dict):
-        sources = answer_obj.get("sources", []) or []
-
-    low_confidence = False
-    if normalized_answer.startswith("I don't know based on the provided information.") or normalized_answer.startswith("I don't have an answer"):
-        low_confidence = True
-    else:
-        if sources:
-            low_confidence = False
-        else:
-            if top_score >= CONFIDENCE_THRESHOLD or avg_top3 >= CONFIDENCE_THRESHOLD:
-                low_confidence = False
-            else:
-                if len(normalized_answer) < 60:
-                    low_confidence = True
-                else:
-                    low_confidence = False
-
-    if low_confidence:
-        record_low_confidence(qa_input, normalized_answer, session_id)
-        contact_msg = (
-            f"\n\nI couldn't find a confident answer in my knowledge base. "
-            f"For official help, please feel free to get connected with an official."
-            " They can provide authoritative assistance."
-        )
-        if normalized_answer.startswith("I don't know based on the provided information.") or normalized_answer.startswith("I don't have an answer"):
-            answer = (
-                "I don't know based on the provided information."
-                + " If you need an authoritative answer, please feel free to get connected with an official."
-            )
-        else:
-            answer = (answer or "").rstrip() + contact_msg
-
-        if isinstance(answer_obj, dict):
-            answer_obj["low_confidence"] = True
-            answer_obj["top_retrieval_score"] = top_score
-            answer_obj["avg_top3_retrieval_score"] = avg_top3
-    else:
-        if isinstance(answer_obj, dict):
-            answer_obj["low_confidence"] = False
-            answer_obj["top_retrieval_score"] = top_score
-            answer_obj["avg_top3_retrieval_score"] = avg_top3
-
-    # 6) save assistant message
-    append_history(session_id, bot_id, "assistant", answer)
-
-    # 7) log
-    q_embedding = embed_query(qa_input)[0].tolist()
-
-    chat_collection.insert_one({
-        "session_id": session_id,
-        "bot_id": bot_id,
-        "FAQ": qa_input,
-        "answer": answer,
-        "timestamp": datetime.utcnow(),
-        "question_embedding": q_embedding,
-        "low_confidence": low_confidence
-    })
-
-
-    resp = {"response": answer, "session_id": session_id, "bot_id": bot_id}
-    if isinstance(answer_obj, dict):
-        resp["sources"] = answer_obj.get("sources", [])
-        resp["low_confidence"] = answer_obj.get("low_confidence", False)
-        resp["top_retrieval_score"] = answer_obj.get("top_retrieval_score", 0.0)
-        resp["avg_top3_retrieval_score"] = answer_obj.get("avg_top3_retrieval_score", 0.0)
-        if answer_obj.get("assumptions"):
-            resp["assumptions"] = answer_obj["assumptions"]
-        if answer_obj.get("missing_info"):
-            resp["missing_info"] = answer_obj["missing_info"]
-
-    return jsonify(resp)
-
-# ---- ADMIN PIPELINE ENDPOINTS (per-bot) ----
-# @app.route("/run-crawler", methods=["POST"])
-# def run_crawler():
-#     if not session.get("admin_logged_in"):
-#         return redirect(url_for("admin_login"))    
-#     body = request.json or {}
-#     start_url = body.get("start")
-#     bot_id = body.get("bot_id")
-
-#     if not start_url:
-#         return jsonify({"error": "start URL is required"}), 400
-#     if not bot_id:
-#         return jsonify({"error": "bot_id is required"}), 400
-
-#     max_pages = body.get("max_pages", 200)
-#     force = body.get("force", False)
-#     render_js = body.get("render_js", False)
-
-#     saved = crawl_site(
-#         start_url=start_url,
-#         max_pages=int(max_pages),
-#         force=bool(force),
-#         render_js=bool(render_js),
-#         bot_id=bot_id,
-#         dest_domain=None,
-#         politeness=1.0
-#     )
-
-#     BOT_EMB_CACHE.pop(bot_id, None)
-#     return jsonify({"status": "ok", "saved_pages": saved})
-
-# @app.route("/run-embedding", methods=["POST"])
-# def run_embedding_api():
-#     if not session.get("admin_logged_in"):
-#         return redirect(url_for("admin_login"))
-#     body = request.json or {}
-#     bot_id = body.get("bot_id")
-#     if not bot_id:
-#         return jsonify({"error": "bot_id is required"}), 400
-#     try:
-#         run_embedding_for_bot(bot_id)
-#         BOT_EMB_CACHE.pop(bot_id, None)
-#         return jsonify({"status": "ok"}), 200
-#     except Exception as e:
-#         return jsonify({"error": str(e)}), 500
-
-# @app.route("/run-chunking", methods=["POST"])
-# def run_chunking_api():
-#     if not session.get("admin_logged_in"):
-#         return redirect(url_for("admin_login"))
-#     body = request.json or {}
-#     bot_id = body.get("bot_id")
-#     if not bot_id:
-#         return jsonify({"error": "bot_id is required"}), 400
-#     try:
-#         run_chunking_for_bot(bot_id)
-#         BOT_EMB_CACHE.pop(bot_id, None)
-#         return jsonify({"status": "ok"}), 200
-#     except Exception as e:
-#         return jsonify({"error": str(e)}), 500
-
-
-
-from flask import render_template, request, redirect, url_for, session, flash
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
@@ -756,26 +185,114 @@ def admin_login():
         username = request.form.get("username")
         password = request.form.get("password")
 
-        # 🔒 Hardcoded admin credentials (can move to env/db later)
-        if username == "admin" and password == "admin123":
+        # debug print (optional but useful)
+        print(username, password)
+
+        if username == "admin" and password == "admin":
             session["admin_logged_in"] = True
-            return redirect(url_for("admin_pipeline"))
+            return redirect("/admin/pipeline")
         else:
             flash("Invalid credentials", "error")
+            return redirect("/admin/login")
 
     return render_template("login.html")
 
-
-
 @app.route("/admin/pipeline")
-def admin_pipeline():
-    if not session.get("admin_logged_in"):
-        return redirect(url_for("admin_login"))
+def pipeline():
+    data = list(bots_collection.find({}, {"_id": 0}))
+    return render_template("admin_dashboard.html", data=data)
 
+@app.route("/chat-ui")
+def chat_ui():
     return render_template("chat.html")
 
 
+@app.route("/bots", methods=["GET"])
+def list_bots():
+    bots = list(bots_collection.find({}, {"_id": 0}))
+    return jsonify(bots)
 
+@app.route("/create-bot", methods=["POST"])
+def create_bot():
+    body = request.json or {}
+    start_url = body.get("start_url")
+
+    bot_id = str(uuid.uuid4())
+    bots_collection.insert_one({
+        "bot_id": bot_id,
+        "start_url": start_url,
+        "status": "creating"
+    })
+
+    from scrapper import crawl_site
+    from chunker import run_chunking_for_bot
+    from vec_emb import run_embedding_for_bot
+
+    def run_pipeline(bot_id, start_url):
+        try:
+            crawl_site(start_url=start_url, bot_id=bot_id)
+            run_chunking_for_bot(bot_id)
+            run_embedding_for_bot(bot_id)
+            bots_collection.update_one(
+                {"bot_id": bot_id},
+                {"$set": {"status": "ready"}}
+            )
+        except Exception as e:
+            print(f"Pipeline failed for bot {bot_id}:", e)
+            bots_collection.update_one(
+                {"bot_id": bot_id},
+                {"$set": {"status": "error"}}
+            )
+
+    threading.Thread(target=run_pipeline, args=(bot_id, start_url), daemon=True).start()
+
+    return jsonify({"bot_id": bot_id})
+
+@app.route("/create-bot", methods=["GET"])
+def create_bot_page():
+    return render_template("chat.html")
+
+@app.route("/bot/<bot_id>")
+def bot_chat(bot_id):
+    return render_template("chat.html")
+
+@app.route("/chat", methods=["POST"])
+def chat():
+    data = request.json
+    bot_id = data["bot_id"]
+    question = data["message"]
+    session_id = data.get("session_id") or create_session_id()
+
+    append_history(session_id, bot_id, "user", question)
+
+    retrieved = retrieve_context(bot_id, question)
+    context = build_context(retrieved)
+
+    answer = ask_llm(question, context)
+
+    if not retrieved:
+        return jsonify({
+            "response": "I couldn't find relevant information.",
+            "session_id": session_id,
+            "bot_id": bot_id
+        })
+
+    append_history(session_id, bot_id, "assistant", answer)
+
+    chat_collection.insert_one({
+        "session_id": session_id,
+        "bot_id": bot_id,
+        "question": question,
+        "answer": answer,
+        "timestamp": datetime.now(UTC)
+    })
+
+    return jsonify({
+        "response": answer,
+        "session_id": session_id,
+        "bot_id": bot_id
+    })
+
+# ---------------- RUN ----------------
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(debug=True, use_reloader=False)

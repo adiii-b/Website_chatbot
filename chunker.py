@@ -15,7 +15,7 @@ from pymongo import MongoClient, ASCENDING
 from pymongo.errors import PyMongoError
 # MONGO_URI = "mongodb://localhost:27017/"
 
-MONGO_URI = os.getenv("MONGO_URI")
+MONGO_URI = os.getenv("MONGO_URI") or "mongodb://localhost:27017/"
 
 MONGO_DBNAME = "chat_bot_db"
 SOURCE_COLLECTION = "pages"
@@ -203,7 +203,7 @@ def process_from_mongo(client_uri, dbname, source_collname, target_collname, out
     session = None
     cursor = None
     try:
-        session = client.start_session()
+        session = session
         filter_query = {"bot_id": bot_id}
 
         is_cloud = "mongodb+srv://" in client_uri.lower()
