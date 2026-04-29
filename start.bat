@@ -25,7 +25,7 @@ echo Waiting for Qdrant...
 :wait_qdrant
 curl -s http://127.0.0.1:6333/healthz >nul 2>&1
 if %errorlevel% neq 0 (
-    timeout /t 1 /nobreak >nul
+    ping -n 2 127.0.0.1 >nul 2>&1
     goto wait_qdrant
 )
 echo Qdrant ready.

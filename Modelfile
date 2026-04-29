@@ -1,0 +1,1 @@
+FROM "C:\PROJECTS\offline_chatbot\models\qwen-tutor-q4.gguf"

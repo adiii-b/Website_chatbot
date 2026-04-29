@@ -43,7 +43,7 @@ SEMANTIC_CACHE_THRESHOLD = 0.90
 MAX_CACHE_CANDIDATES = 50
 MAX_HISTORY_TURNS = 120
 MAX_HISTORY_CHARS = 8000
-MAX_CONTEXT_CHARS = 4000
+MAX_CONTEXT_CHARS = 3000
 
 #embedding
 embedder = SentenceTransformer(MODEL_NAME)
@@ -131,8 +131,9 @@ def ask_llm_stream(question, context, history=None):
         {
             "role": "system",
             "content": (
-                "Answer using only the information below. Be brief and natural. "
-                "If the answer isn't there, say 'I don't have that information.'"
+                "You are a helpful assistant. Use ONLY the provided info to answer. "
+                "Keep answers under 3 sentences. "
+                "If the info does not contain the answer, say 'I don't have that information.'"
             )
         }
     ]
@@ -146,9 +147,10 @@ def ask_llm_stream(question, context, history=None):
     })
 
     return local_client.chat.completions.create(
-        model="llama3",
+        model="fast-qwen",
         messages=messages,
-        stream=True
+        stream=True,
+        max_tokens=200
     )
 
 # routes
@@ -240,9 +242,12 @@ def chat():
     question = data["message"]
     session_id = data.get("session_id") or create_session_id()
 
+    import time as _time
     append_history(session_id, bot_id, "user", question)
 
+    t0 = _time.time()
     history = get_history(session_id, bot_id)
+    print(f"[TIMING] get_history: {_time.time()-t0:.2f}s")
 
     search_query = question
     if len(question.split()) <= 8 and history:
@@ -250,7 +255,9 @@ def chat():
         history_snippet = " ".join(t["content"] for t in last_turns)
         search_query = f"{history_snippet} {question}"
 
+    t1 = _time.time()
     retrieved = retrieve_context(bot_id, search_query)
+    print(f"[TIMING] retrieve_context (embed+qdrant): {_time.time()-t1:.2f}s")
 
     if not retrieved:
         def no_results():
@@ -259,7 +266,9 @@ def chat():
         return Response(stream_with_context(no_results()), mimetype="text/event-stream")
 
     context = build_context(retrieved)
+    t2 = _time.time()
     llm_stream = ask_llm_stream(question, context, history)
+    print(f"[TIMING] llm stream init: {_time.time()-t2:.2f}s")
 
     def generate():
         full_answer = []

@@ -178,7 +178,7 @@ def score(url):
 
 def crawl_site(start_url: str,
                dest_domain: str = None,
-               max_pages: int = 100,
+               max_pages: int = 250,
                render_js: bool = False,
                politeness: float = 1.0,
                force: bool = False,

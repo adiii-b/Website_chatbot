@@ -1126,13 +1126,12 @@
 
         sendBtn.disabled = true;
 
-        const loadingId = "loading-" + Date.now();
-        const loadDiv = document.createElement("div");
-        loadDiv.className = "message assistant";
-        loadDiv.id = loadingId;
-        loadDiv.style.opacity = "0.7";
-        loadDiv.innerText = "...";
-        chatBox.appendChild(loadDiv);
+        // Create the assistant bubble immediately — user sees it appear at once
+        const msgDiv = document.createElement("div");
+        msgDiv.className = "message assistant";
+        msgDiv.style.opacity = "0.7";
+        msgDiv.innerText = "...";
+        chatBox.appendChild(msgDiv);
         chatBox.scrollTop = chatBox.scrollHeight;
 
         try {
@@ -1146,26 +1145,45 @@
                 })
             });
 
-            if (!res.ok) {
-                const errData = await res.json().catch(() => ({}));
-                throw new Error(errData.error || "Chat request failed");
-            }
+            if (!res.ok) throw new Error("Chat request failed");
 
-            const data = await res.json();
-            const responseText = data.response || "No response.";
+            // Read the streamed response token by token
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            let firstToken = true;
 
-            if (data.session_id) currentSessionId = data.session_id;
-            if (data.bot_id && !currentBotId) currentBotId = data.bot_id;
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
 
-            const loadEl = document.getElementById(loadingId);
-            if (loadEl) {
-                loadEl.innerText = responseText;
-                loadEl.style.opacity = "1";
+                buffer += decoder.decode(value, { stream: true });
+
+                // SSE lines look like: "data: {...}\n\n"
+                const lines = buffer.split("\n\n");
+                buffer = lines.pop(); // keep incomplete last chunk
+
+                for (const line of lines) {
+                    if (!line.startsWith("data: ")) continue;
+                    const payload = JSON.parse(line.slice(6));
+
+                    if (payload.session_id) currentSessionId = payload.session_id;
+                    if (payload.bot_id && !currentBotId) currentBotId = payload.bot_id;
+
+                    if (!payload.done && payload.token) {
+                        if (firstToken) {
+                            msgDiv.innerText = "";   // clear the "..."
+                            msgDiv.style.opacity = "1";
+                            firstToken = false;
+                        }
+                        msgDiv.innerText += payload.token;
+                        chatBox.scrollTop = chatBox.scrollHeight;
+                    }
+                }
             }
         } catch (err) {
             console.error(err);
-            const loadEl = document.getElementById(loadingId);
-            if (loadEl) loadEl.innerText = "Error connecting to bot.";
+            msgDiv.innerText = "Error connecting to bot.";
         } finally {
             sendBtn.disabled = false;
         }

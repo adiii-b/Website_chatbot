@@ -22,3 +22,22 @@ Improvements:
 
 qdrant dashboard: http://127.0.0.1:6333/dashboard#/collections
 
+--> Local LLama branch
+1)remove llama index because we are directly passing strings into the llm, no need to format it in any weird with_payload, instead we just have a 
+chat message list
+
+2)inside ask_llm: we are appending a system prompt(basically a prompt that defines how llm is meant to behave for the whole convo)
+ and a message list of the last 10 turns of the conversations and a user prompt which is the current query from user
+
+3) switched from llama3 to qwen2.5 models for better performance on CPU
+
+4) added streaming (true token-wise) so responses appear word by word instead of waiting for full generation
+- Flask uses Response + stream_with_context with SSE (Server-Sent Events)
+- Ollama called with stream=True, each token yielded immediately to the browser
+- Frontend uses res.body.getReader() to consume tokens as they arrive
+
+5) created fast-qwen using a Modelfile to optimize qwen2.5:1.5b for CPU inference
+- num_ctx 512: smaller context window = less memory overhead and faster prefill
+- num_thread 8: pins one thread per core on Ryzen 7, avoids auto-detection overhead
+- num_keep -1: model stays permanently loaded, eliminates cold start penalty on first request
+- same weights as base 1.5b, only runtime behavior changes
